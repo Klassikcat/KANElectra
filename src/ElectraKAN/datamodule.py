@@ -5,7 +5,7 @@ from os import PathLike
 
 import torch
 from pyarrow import parquet as pq
-from transformers import AutoTokenizer
+from transformers.models.auto.tokenization_auto import AutoTokenizer  # top-level import makes pyright parse ~1800 files
 from transformers.tokenization_utils import PreTrainedTokenizer
 from torch.utils.data import Dataset, DataLoader
 import torch.nn.functional as F
@@ -23,7 +23,8 @@ class ElectraKANDataModule(ptl.LightningDataModule):
         test_dataset: Dataset[Batch],
         batch_size: int,
         num_workers: int,
-        pin_memory: bool
+        pin_memory: bool,
+        drop_last: bool = False,
     ) -> None:
         super().__init__()
         self.train_dataset = train_dataset
@@ -32,6 +33,7 @@ class ElectraKANDataModule(ptl.LightningDataModule):
         self.batch_size = batch_size
         self.num_workers = num_workers
         self.pin_memory = pin_memory
+        self.drop_last = drop_last
 
     def train_dataloader(self) -> DataLoader[Batch]:
         return DataLoader(
@@ -39,7 +41,8 @@ class ElectraKANDataModule(ptl.LightningDataModule):
             batch_size=self.batch_size,
             num_workers=self.num_workers,
             pin_memory=self.pin_memory,
-            shuffle=True
+            shuffle=True,
+            drop_last=self.drop_last,
         )
 
     def val_dataloader(self) -> DataLoader[Batch]:
@@ -48,7 +51,8 @@ class ElectraKANDataModule(ptl.LightningDataModule):
             batch_size=self.batch_size,
             num_workers=self.num_workers,
             pin_memory=self.pin_memory,
-            shuffle=False
+            shuffle=False,
+            drop_last=self.drop_last,
         )
 
     def test_dataloader(self) -> DataLoader[Batch]:
@@ -57,7 +61,8 @@ class ElectraKANDataModule(ptl.LightningDataModule):
             batch_size=self.batch_size,
             num_workers=self.num_workers,
             pin_memory=self.pin_memory,
-            shuffle=False
+            shuffle=False,
+            drop_last=self.drop_last,
         )
 
 

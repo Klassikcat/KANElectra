@@ -25,10 +25,12 @@ class ElectraModel(pl.LightningModule):
         # (L1 + entropy, as in the KAN paper). 0 disables it.
         self.kan_reg_weight = float(config.get("kan_reg_weight", 0.0))
 
-        self.accuracy = Accuracy(task="multiclass", num_classes=2)
-        self.precision = Precision(task="multiclass", num_classes=2)
-        self.recall = Recall(task="multiclass", num_classes=2)
-        self.f1 = FBetaScore(task="multiclass", num_classes=2, beta=1.0)
+        self.accuracy = Accuracy(task="multiclass", num_classes=2, ignore_index=-100)
+        self.precision = Precision(task="multiclass", num_classes=2, ignore_index=-100)
+        self.recall = Recall(task="multiclass", num_classes=2, ignore_index=-100)
+        self.f1 = FBetaScore(
+            task="multiclass", num_classes=2, beta=1.0, ignore_index=-100
+        )
 
     def locate_mask(self, input_ids: Tensor) -> Tensor:
         return input_ids == self.config.mask_token_id
@@ -41,12 +43,19 @@ class ElectraModel(pl.LightningModule):
     ) -> tuple[Tensor, Tensor]:
         """Inference: returns (replaced_input_ids, discriminator_logits)."""
         mask = self.locate_mask(input_ids)
-        gen_log_probs = self.generator(
-            input_ids, attention_mask, token_type_ids, select_mask=mask
-        )
-        sampled = self.sample(gen_log_probs)
-        replaced = input_ids.clone()
-        replaced[mask] = sampled
+        if input_ids.device.type == "xla":
+            gen_log_probs = self.generator(
+                input_ids, attention_mask, token_type_ids, select_mask=None
+            )
+            sampled = self.sample_static(gen_log_probs)
+            replaced = torch.where(mask, sampled, input_ids)
+        else:
+            gen_log_probs = self.generator(
+                input_ids, attention_mask, token_type_ids, select_mask=mask
+            )
+            sampled = self.sample(gen_log_probs)
+            replaced = input_ids.clone()
+            replaced[mask] = sampled
         return replaced, self.discriminator(replaced, attention_mask, token_type_ids)
 
     @staticmethod
@@ -58,25 +67,41 @@ class ElectraModel(pl.LightningModule):
         probs = gen_log_probs.detach().float().exp()
         return torch.multinomial(probs, num_samples=1).squeeze(-1)
 
+    @staticmethod
+    @torch.no_grad()
+    def sample_static(gen_log_probs: Tensor) -> Tensor:
+        """Static-shape categorical sampling via Gumbel-Max (XLA/TPU-friendly)."""
+        u = torch.rand_like(gen_log_probs, dtype=torch.float32).clamp_(1e-6, 1.0 - 1e-6)
+        gumbel = -torch.log(-torch.log(u))
+        return (gen_log_probs.detach().float() + gumbel).argmax(dim=-1)
+
     def _shared_step(self, batch: Batch, stage: str) -> None:
         masked_input_ids, attention_mask, token_type_ids, input_ids = batch
         training = stage == "train"
         mask = self.locate_mask(masked_input_ids)
-        has_masked = bool(mask.any())
+        is_xla = masked_input_ids.device.type == "xla"
 
         if training:
             generator_optimizer, discriminator_optimizer = cast(
                 list[torch.optim.Optimizer], self.optimizers()
             )
 
-        # 1) Generator: logits only on masked positions ([M, vocab], not
-        #    [B, L, vocab]). Its graph is freed by backward before the
-        #    discriminator runs, so both graphs never sit in memory at once.
-        if has_masked:
+        # 1) Generator forward/backward (freed before discriminator runs).
+        #    On XLA/TPU, keep static [B, L, V] shapes to avoid per-step recompilation.
+        if is_xla:
             gen_log_probs = self.generator(
-                masked_input_ids, attention_mask, token_type_ids, select_mask=mask
+                masked_input_ids, attention_mask, token_type_ids, select_mask=None
             )
-            generator_loss = F.nll_loss(gen_log_probs, input_ids[mask])
+            masked_targets = torch.where(
+                mask, input_ids, torch.full_like(input_ids, -100)
+            )
+            nll_sum = F.nll_loss(
+                gen_log_probs.reshape(-1, gen_log_probs.size(-1)),
+                masked_targets.reshape(-1),
+                ignore_index=-100,
+                reduction="sum",
+            )
+            generator_loss = nll_sum / mask.sum().clamp(min=1)
             if training:
                 self.manual_backward(generator_loss)
                 generator_optimizer.step()
@@ -88,22 +113,56 @@ class ElectraModel(pl.LightningModule):
                 on_epoch=True,
                 prog_bar=True,
             )
-            sampled = self.sample(gen_log_probs)
+            sampled = self.sample_static(gen_log_probs)
             del gen_log_probs, generator_loss
+            replaced = torch.where(mask, sampled, input_ids)
         else:
-            sampled = input_ids.new_zeros(0)
+            has_masked = bool(mask.any())
+            if has_masked:
+                gen_log_probs = self.generator(
+                    masked_input_ids, attention_mask, token_type_ids, select_mask=mask
+                )
+                generator_loss = F.nll_loss(gen_log_probs, input_ids[mask])
+                if training:
+                    self.manual_backward(generator_loss)
+                    generator_optimizer.step()
+                    generator_optimizer.zero_grad()
+                self.log(
+                    f"{stage}_generator_loss",
+                    generator_loss.detach(),
+                    on_step=True,
+                    on_epoch=True,
+                    prog_bar=True,
+                )
+                sampled = self.sample(gen_log_probs)
+                del gen_log_probs, generator_loss
+            else:
+                sampled = input_ids.new_zeros(0)
+
+            replaced = input_ids.clone()
+            replaced[mask] = sampled
 
         # 2) Discriminator on (original tokens with masked ones replaced).
-        replaced = input_ids.clone()
-        replaced[mask] = sampled
         labels = self.create_discriminator_labels(input_ids, replaced)
         discriminator_logits = self.discriminator(
             replaced, attention_mask, token_type_ids
         )
         valid = attention_mask.bool()  # ignore [PAD]
-        logits_valid = discriminator_logits[valid]
-        labels_valid = labels[valid]
-        discriminator_loss = F.cross_entropy(logits_valid, labels_valid)
+        if is_xla:
+            disc_targets = torch.where(valid, labels, torch.full_like(labels, -100))
+            discriminator_loss = F.cross_entropy(
+                discriminator_logits.reshape(-1, 2),
+                disc_targets.reshape(-1),
+                ignore_index=-100,
+            )
+            preds = torch.argmax(discriminator_logits.detach(), dim=-1).reshape(-1)
+            metric_targets = disc_targets.reshape(-1)
+        else:
+            logits_valid = discriminator_logits[valid]
+            labels_valid = labels[valid]
+            discriminator_loss = F.cross_entropy(logits_valid, labels_valid)
+            preds = torch.argmax(logits_valid.detach(), dim=-1)
+            metric_targets = labels_valid
 
         loss = discriminator_loss
         if self.kan_reg_weight > 0:
@@ -128,15 +187,14 @@ class ElectraModel(pl.LightningModule):
             # kept after pretraining.
             self.log("val_loss", discriminator_loss.detach(), on_epoch=True)
 
-        preds = torch.argmax(logits_valid.detach(), dim=-1)
-        self.log(f"{stage}_accuracy", self.accuracy(preds, labels_valid), on_epoch=True)
+        self.log(f"{stage}_accuracy", self.accuracy(preds, metric_targets), on_epoch=True)
         self.log(
-            f"{stage}_precision", self.precision(preds, labels_valid), on_epoch=True
+            f"{stage}_precision", self.precision(preds, metric_targets), on_epoch=True
         )
-        self.log(f"{stage}_recall", self.recall(preds, labels_valid), on_epoch=True)
+        self.log(f"{stage}_recall", self.recall(preds, metric_targets), on_epoch=True)
         self.log(
             f"{stage}_f1",
-            self.f1(preds, labels_valid),
+            self.f1(preds, metric_targets),
             on_epoch=True,
             prog_bar=True,
             on_step=training,
