@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import cast
 
 import torch
@@ -11,18 +12,18 @@ import torch.nn.functional as F
 class KANLinear(torch.nn.Module):
     def __init__(
         self,
-        in_features,
-        out_features,
-        grid_size=5,
-        spline_order=3,
-        scale_noise=0.1,
-        scale_base=1.0,
-        scale_spline=1.0,
-        enable_standalone_scale_spline=True,
-        base_activation=torch.nn.SiLU,
-        grid_eps=0.02,
-        grid_range=[-1, 1],
-    ):
+        in_features: int,
+        out_features: int,
+        grid_size: int = 5,
+        spline_order: int = 3,
+        scale_noise: float = 0.1,
+        scale_base: float = 1.0,
+        scale_spline: float = 1.0,
+        enable_standalone_scale_spline: bool = True,
+        base_activation: type[torch.nn.Module] = torch.nn.SiLU,
+        grid_eps: float = 0.02,
+        grid_range: Sequence[float] = [-1, 1],
+    ) -> None:
         super(KANLinear, self).__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -61,7 +62,7 @@ class KANLinear(torch.nn.Module):
 
         self.reset_parameters()
 
-    def reset_parameters(self):
+    def reset_parameters(self) -> None:
         torch.nn.init.xavier_uniform_(self.base_weight, gain=self.scale_base)
         with torch.no_grad():
             noise = (
@@ -88,7 +89,7 @@ class KANLinear(torch.nn.Module):
             if self.enable_standalone_scale_spline:
                 torch.nn.init.constant_(self.spline_scaler, self.scale_spline)
 
-    def b_splines(self, x: torch.Tensor):
+    def b_splines(self, x: torch.Tensor) -> torch.Tensor:
         """
         Compute the B-spline bases for the given input tensor.
 
@@ -124,7 +125,7 @@ class KANLinear(torch.nn.Module):
         )
         return bases.contiguous()
 
-    def curve2coeff(self, x: torch.Tensor, y: torch.Tensor):
+    def curve2coeff(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         """
         Compute the coefficients of the curve that interpolates the given
         points.
@@ -160,25 +161,63 @@ class KANLinear(torch.nn.Module):
         return result.contiguous()
 
     @property
-    def scaled_spline_weight(self):
-        return self.spline_weight * (
-            self.spline_scaler.unsqueeze(-1)
-            if self.enable_standalone_scale_spline
-            else 1.0
-        )
+    def scaled_spline_weight(self) -> torch.Tensor:
+        if not self.enable_standalone_scale_spline:
+            # avoid allocating an (out, in, coeff) copy on every forward
+            return self.spline_weight
+        return self.spline_weight * self.spline_scaler.unsqueeze(-1)
 
-    def forward(self, x: torch.Tensor):
-        assert x.dim() == 2 and x.size(1) == self.in_features
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Accepts (..., in_features) and returns (..., out_features)."""
+        assert x.size(-1) == self.in_features
+        leading_shape = x.shape[:-1]
+        x = x.reshape(-1, self.in_features)
 
         base_output = F.linear(self.base_activation(x), self.base_weight)
+        # B-spline recursion is computed in fp32: the grid comparisons and
+        # divisions lose too much precision in bf16/fp16.
+        bases = self.b_splines(x.float()).to(x.dtype)
         spline_output = F.linear(
-            self.b_splines(x).view(x.size(0), -1),
+            bases.view(x.size(0), -1),
             self.scaled_spline_weight.view(self.out_features, -1),
         )
-        return base_output + spline_output
+        out = base_output + spline_output
+        return out.reshape(*leading_shape, self.out_features)
 
     @torch.no_grad()
-    def update_grid(self, x: torch.Tensor, margin=0.01):
+    def edge_curves(
+        self, num_points: int = 200
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Evaluate every learned edge function phi_{j,i} on the grid range.
+
+        Returns:
+            xs: (num_points, in_features) input values per input dim.
+            ys: (out_features, in_features, num_points) phi_{j,i}(x).
+        """
+        lo = self.grid[:, self.spline_order]
+        hi = self.grid[:, -self.spline_order - 1]
+        steps = torch.linspace(0, 1, num_points, device=self.grid.device)
+        xs = lo.unsqueeze(0) + steps.unsqueeze(1) * (hi - lo).unsqueeze(0)
+        # Clamp just inside the right edge so the last point has a basis.
+        xs = torch.minimum(xs, hi.unsqueeze(0) - 1e-6)
+        bases = self.b_splines(xs)  # (P, in, coeff)
+        spline = torch.einsum(
+            "pic,oic->oip", bases, self.scaled_spline_weight.float()
+        )
+        base = self.base_weight.float().unsqueeze(-1) * self.base_activation(
+            xs
+        ).T.unsqueeze(0)
+        return xs, base + spline
+
+    @torch.no_grad()
+    def edge_importance(self, num_points: int = 200) -> torch.Tensor:
+        """Mean |phi_{j,i}| over the grid range. Shape (out, in)."""
+        _, ys = self.edge_curves(num_points)
+        return ys.abs().mean(-1)
+
+    @torch.no_grad()
+    def update_grid(self, x: torch.Tensor, margin: float = 0.01) -> None:
         assert x.dim() == 2 and x.size(1) == self.in_features
         batch = x.size(0)
 
@@ -243,8 +282,8 @@ class KANLinear(torch.nn.Module):
         )
 
     def regularization_loss(
-        self, regularize_activation=1.0, regularize_entropy=1.0
-    ):
+        self, regularize_activation: float = 1.0, regularize_entropy: float = 1.0
+    ) -> torch.Tensor:
         """
         Compute the regularization loss.
 
@@ -261,28 +300,91 @@ class KANLinear(torch.nn.Module):
         """
         l1_fake = self.spline_weight.abs().mean(-1)
         regularization_loss_activation = l1_fake.sum()
-        p = l1_fake / regularization_loss_activation
-        regularization_loss_entropy = -torch.sum(p * p.log())
+        p = l1_fake / (regularization_loss_activation + 1e-12)
+        regularization_loss_entropy = -torch.sum(p * torch.log(p + 1e-12))
         return (
             regularize_activation * regularization_loss_activation
             + regularize_entropy * regularization_loss_entropy
         )
 
 
+class LowRankKANLinear(torch.nn.Module):
+    """
+    y = W x + b + U * KAN(LayerNorm(V x))
+
+    A dense linear path keeps full-rank capacity, and a B-spline KAN runs
+    only inside a rank-r bottleneck. Spline activations and parameters
+    shrink from O(in * out) edges to O(r * r) edges, so memory scales with
+    r instead of the hidden size.
+
+    The bottleneck input is normalized (LayerNorm without affine), so the
+    spline domain stays fixed at grid_range. Every edge curve is then
+    plotted on the same axis, and inputs rarely fall outside the grid,
+    where B-spline bases are zero.
+
+    U is zero-initialized: at step 0 the layer equals nn.Linear, and the
+    spline path is learned on top of it (LoRA-style).
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        rank: int = 64,
+        grid_size: int = 5,
+        spline_order: int = 3,
+        grid_range: tuple[float, float] = (-3.0, 3.0),
+        bias: bool = True,
+        scale_noise: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.rank = rank
+        self.linear = torch.nn.Linear(in_features, out_features, bias=bias)
+        self.down = torch.nn.Linear(in_features, rank, bias=False)
+        self.norm = torch.nn.LayerNorm(rank, elementwise_affine=False)
+        self.kan = KANLinear(
+            rank,
+            rank,
+            grid_size=grid_size,
+            spline_order=spline_order,
+            scale_noise=scale_noise,
+            enable_standalone_scale_spline=False,
+            grid_range=list(grid_range),
+        )
+        self.up = torch.nn.Linear(rank, out_features, bias=False)
+        torch.nn.init.zeros_(self.up.weight)
+
+    def bottleneck(self, x: torch.Tensor) -> torch.Tensor:
+        """The normalized rank-r input the spline edges see."""
+        return self.norm(self.down(x))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x) + self.up(self.kan(self.bottleneck(x)))
+
+    def regularization_loss(
+        self, regularize_activation: float = 1.0, regularize_entropy: float = 1.0
+    ) -> torch.Tensor:
+        return self.kan.regularization_loss(
+            regularize_activation, regularize_entropy
+        )
+
+
 class KAN(torch.nn.Module):
     def __init__(
         self,
-        width,
-        grid=3,
-        k=3,
-        noise_scale=0.1,
-        noise_scale_base=1.0,
-        scale_spline=1.0,
-        base_fun=torch.nn.SiLU,
-        grid_eps=0.02,
-        grid_range=[-1, 1],
-        bias_trainable=True,
-    ):
+        width: Sequence[int],
+        grid: int = 3,
+        k: int = 3,
+        noise_scale: float = 0.1,
+        noise_scale_base: float = 1.0,
+        scale_spline: float = 1.0,
+        base_fun: type[torch.nn.Module] = torch.nn.SiLU,
+        grid_eps: float = 0.02,
+        grid_range: Sequence[float] = [-1, 1],
+        bias_trainable: bool = True,
+    ) -> None:
         super(KAN, self).__init__()
         self.grid_size = grid
         self.spline_order = k
@@ -305,10 +407,9 @@ class KAN(torch.nn.Module):
                 )
             )
 
-    def forward(self, x: torch.Tensor, update_grid=False):
-        B, C, T = x.shape
-
-        x = x.view(-1, T)
+    def forward(self, x: torch.Tensor, update_grid: bool = False) -> torch.Tensor:
+        leading_shape = x.shape[:-1]
+        x = x.reshape(-1, x.size(-1))
 
         for layer in self.layers:
             linear_layer = cast(KANLinear, layer)
@@ -316,15 +417,11 @@ class KAN(torch.nn.Module):
                 linear_layer.update_grid(x)
             x = linear_layer(x)
 
-        U = x.shape[1]
-
-        x = x.view(B, C, U)
-
-        return x
+        return x.reshape(*leading_shape, x.size(-1))
 
     def regularization_loss(
-        self, regularize_activation=1.0, regularize_entropy=1.0
-    ):
+        self, regularize_activation: float = 1.0, regularize_entropy: float = 1.0
+    ) -> torch.Tensor | int:
         return sum(
             cast(KANLinear, layer).regularization_loss(
                 regularize_activation, regularize_entropy

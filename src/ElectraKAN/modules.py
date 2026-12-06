@@ -1,12 +1,30 @@
-from typing import override
-import math
+from collections.abc import Mapping
+from typing import Any
+
 import torch
 from torch import nn, Tensor, LongTensor
-from .kan import KAN
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+from .kan import KANLinear, LowRankKANLinear
+
+
+def make_projection(
+    in_features: int, out_features: int, kan: Mapping[str, Any] | None
+) -> nn.Module:
+    """nn.Linear when kan is None, else a low-rank B-spline KAN layer."""
+    if kan is None:
+        return nn.Linear(in_features, out_features)
+    return LowRankKANLinear(in_features, out_features, **dict(kan))
 
 
 class ElectraGenerator(nn.Module):
+    """
+    The generator is discarded after pretraining, so it uses plain
+    nn.Linear projections by default (kan=None) and should be smaller
+    than the discriminator (1/4 - 1/3 of its hidden size in the paper).
+    """
+
     def __init__(
         self,
         vocab_size: int,
@@ -18,8 +36,11 @@ class ElectraGenerator(nn.Module):
         ff_dim: int,
         num_layers: int,
         max_pos_embedding: int,
-    ):
+        kan: Mapping[str, Any] | None = None,
+        gradient_checkpointing: bool = False,
+    ) -> None:
         super().__init__()
+        assert embedding_dim == hidden_dim, "embedding_dim must equal hidden_dim"
         self.embedding = InputEmbedding(
             vocab_size,
             embedding_dim,
@@ -27,30 +48,44 @@ class ElectraGenerator(nn.Module):
             embedding_dropout_p,
             max_pos_embedding,
         )
-        self.encoder = ElectraEncoder(hidden_dim, num_heads, num_layers, 0.1, ff_dim)
+        self.encoder = ElectraEncoder(
+            hidden_dim,
+            num_heads,
+            num_layers,
+            0.1,
+            ff_dim,
+            kan=kan,
+            gradient_checkpointing=gradient_checkpointing,
+        )
         self.generator = GeneratorOutput(hidden_dim, vocab_size)
 
-    @override
     def forward(
         self,
         input_ids: LongTensor,
         attention_mask: LongTensor,
         token_type_ids: LongTensor,
+        select_mask: Tensor | None = None,
     ) -> Tensor:
+        """
+        Returns log-probabilities. With select_mask (bool, [B, L]) the vocab
+        projection runs only on the selected positions and the output is
+        [num_selected, vocab]; otherwise [B, L, vocab].
+        """
         embeddings = self.embedding(input_ids, token_type_ids)
         seq_out = self.encoder(embeddings, attention_mask)
+        if select_mask is not None:
+            seq_out = seq_out[select_mask]
         dropouted_seq_output = F.dropout(seq_out, p=0.1, training=self.training)
         return self.generator(dropouted_seq_output)
 
 
 class GeneratorOutput(nn.Module):
-    def __init__(self, hidden: int, vocab_size: int):
+    def __init__(self, hidden: int, vocab_size: int) -> None:
         super().__init__()  # noqa
         self.linear = nn.Linear(hidden, vocab_size)
-        self.softmax = nn.LogSoftmax(dim=-1)
 
-    def forward(self, x):
-        return self.softmax(self.linear(x))
+    def forward(self, x: Tensor) -> Tensor:
+        return F.log_softmax(self.linear(x), dim=-1)
 
 
 class ElectraDiscriminator(nn.Module):
@@ -66,8 +101,12 @@ class ElectraDiscriminator(nn.Module):
         num_layers: int,
         max_pos_embedding: int,
         num_labels: int,
-    ):
+        kan: Mapping[str, Any] | None = None,
+        classifier_kan: bool = True,
+        gradient_checkpointing: bool = False,
+    ) -> None:
         super().__init__()
+        assert embedding_dim == hidden_dim, "embedding_dim must equal hidden_dim"
         self.embedding = InputEmbedding(
             vocab_size,
             embedding_dim,
@@ -75,8 +114,22 @@ class ElectraDiscriminator(nn.Module):
             embedding_dropout_p,
             max_pos_embedding,
         )
-        self.encoder = ElectraEncoder(hidden_dim, num_heads, num_layers, 0.1, ff_dim)
-        self.classifier = KAN(width=[hidden_dim, num_labels])
+        self.encoder = ElectraEncoder(
+            hidden_dim,
+            num_heads,
+            num_layers,
+            0.1,
+            ff_dim,
+            kan=kan,
+            gradient_checkpointing=gradient_checkpointing,
+        )
+        # Full B-spline KAN head: one curve per (hidden dim -> label) edge,
+        # the most directly interpretable layer in the model.
+        self.classifier: nn.Module = (
+            KANLinear(hidden_dim, num_labels, grid_range=[-3, 3])
+            if classifier_kan
+            else nn.Linear(hidden_dim, num_labels)
+        )
 
     def forward(
         self,
@@ -98,20 +151,35 @@ class ElectraEncoder(nn.Module):
         num_layers: int,
         dropout_p: float = 0.1,
         hidden_dim: int | None = None,
-    ):
+        kan: Mapping[str, Any] | None = None,
+        gradient_checkpointing: bool = False,
+    ) -> None:
         super().__init__()
         if not hidden_dim:
             hidden_dim = dim * 4  # default hidden_dim on paper
+        self.gradient_checkpointing = gradient_checkpointing
         self.layers = nn.ModuleList(
             [
-                EncoderLayer(dim, num_heads, hidden_dim, dropout_p)
-                for i in range(num_layers)
+                EncoderLayer(dim, num_heads, hidden_dim, dropout_p, kan=kan)
+                for _ in range(num_layers)
             ]
         )
 
     def forward(self, hidden_states: Tensor, mask: Tensor) -> Tensor:
+        use_ckpt = (
+            self.gradient_checkpointing
+            and self.training
+            and torch.is_grad_enabled()
+        )
         for layer in self.layers:
-            hidden_states = layer(hidden_states, mask)
+            if use_ckpt:
+                # Recompute B-spline intermediates in backward instead of
+                # keeping them for every layer.
+                hidden_states = checkpoint(
+                    layer, hidden_states, mask, use_reentrant=False
+                )
+            else:
+                hidden_states = layer(hidden_states, mask)
         return hidden_states
 
 
@@ -123,7 +191,7 @@ class InputEmbedding(nn.Module):
         vocab_type_size: int,
         embedding_dropout_p: float,
         max_pos_embedding: int,
-    ):
+    ) -> None:
         super().__init__()
         self.embedding = nn.Embedding(vocab_size, embedding_dim)
         self.positional_embedding = nn.Embedding(max_pos_embedding, embedding_dim)
@@ -149,69 +217,51 @@ class InputEmbedding(nn.Module):
         return self.dropout(embeddings)
 
 
-class ScaledDotProductAttention(nn.Module):
-    def __init__(self, dropout_p: float):
-        super().__init__()
-        self.softmax = nn.Softmax(dim=-1)
-
-    def forward(
-        self,
-        query: Tensor,
-        key: Tensor,
-        value: Tensor,
-        attention_mask: LongTensor | None = None,
-    ) -> Tensor:
-        batch_size, n_head, length, d_tensor = query.shape
-        multiplied_kv = torch.matmul(query, key.transpose(2, 3)) / math.sqrt(d_tensor)
-        if attention_mask is not None:
-            broadcased_attention_mask = attention_mask.unsqueeze(1).unsqueeze(2)
-            masked_attention = multiplied_kv.masked_fill(
-                broadcased_attention_mask == 0, -1e9
-            )
-        else:
-            masked_attention = multiplied_kv
-        attention = self.softmax(masked_attention)
-        return torch.matmul(attention, value)
-
-
 class MultiHeadAttention(nn.Module):
-    def __init__(self, dim: int, num_heads: int, dropout_p: float):
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        dropout_p: float,
+        kan: Mapping[str, Any] | None = None,
+    ) -> None:
         super().__init__()
         assert dim % num_heads == 0
-        self.attention = ScaledDotProductAttention(dropout_p)
+        # Q/K/V fused into one projection: one bottleneck + one B-spline
+        # evaluation per layer instead of three.
+        self.qkv = make_projection(dim, 3 * dim, kan)
+        self.fc_out = make_projection(dim, dim, kan)
         self.dropout = nn.Dropout(dropout_p)
-        self.fc_q = KAN(width=[dim, dim])
-        self.fc_k = KAN(width=[dim, dim])
-        self.fc_v = KAN(width=[dim, dim])
-        self.fc_out = KAN(width=[dim, dim])
+        self.dropout_p = dropout_p
         self.num_heads = num_heads
         self.dim = dim
 
-    def forward(
-        self, query: Tensor, key: Tensor, value: Tensor, attention_mask: LongTensor
-    ) -> Tensor:
-        batch_size = query.size(0)
-        length = query.size(1)
-        dim = query.size(2)
-        d_tensor = dim // self.num_heads
+    def forward(self, x: Tensor, attention_mask: Tensor | None) -> Tensor:
+        batch_size, length, dim = x.shape
+        d_head = dim // self.num_heads
 
-        # split
-        query = self.fc_q(query).view(batch_size, self.num_heads, length, d_tensor)
-        key = self.fc_k(key).view(batch_size, self.num_heads, length, d_tensor)
-        value = self.fc_v(value).view(batch_size, self.num_heads, length, d_tensor)
-        attention_output = self.attention(query, key, value, attention_mask)
-        # concat
-        attention_output = (
-            attention_output.transpose(1, 2)
-            .contiguous()
-            .view(batch_size, -1, self.num_heads * (self.dim // self.num_heads))
+        qkv = self.qkv(x).view(batch_size, length, 3, self.num_heads, d_head)
+        query, key, value = qkv.permute(2, 0, 3, 1, 4)  # each [B, H, L, Dh]
+
+        attn_mask = None
+        if attention_mask is not None:
+            attn_mask = attention_mask[:, None, None, :].bool()  # True = attend
+
+        attention_output = F.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=attn_mask,
+            dropout_p=self.dropout_p if self.training else 0.0,
         )
-        output = self.fc_out(attention_output)
-        return self.dropout(output)
+        attention_output = attention_output.transpose(1, 2).reshape(
+            batch_size, length, dim
+        )
+        return self.dropout(self.fc_out(attention_output))
 
 
 class FeedForward(nn.Module):
-    def __init__(self, dim: int, ff_dim: int, dropout_p: float):
+    def __init__(self, dim: int, ff_dim: int, dropout_p: float) -> None:
         super().__init__()
         self.fc1 = nn.Linear(dim, ff_dim)
         self.relu = nn.ReLU()
@@ -227,17 +277,24 @@ class FeedForward(nn.Module):
 
 
 class EncoderLayer(nn.Module):
-    def __init__(self, dim: int, num_heads: int, hidden_dim: int, dropout_p: float):
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        hidden_dim: int,
+        dropout_p: float,
+        kan: Mapping[str, Any] | None = None,
+    ) -> None:
         super().__init__()
-        self.attn = MultiHeadAttention(dim, num_heads, dropout_p)
+        self.attn = MultiHeadAttention(dim, num_heads, dropout_p, kan=kan)
         self.ff = FeedForward(dim, hidden_dim, dropout_p)
         self.norm1 = nn.LayerNorm(dim)
         self.norm2 = nn.LayerNorm(dim)
         self.dropout = nn.Dropout(dropout_p)
 
-    def forward(self, x: Tensor, attention_mask: LongTensor) -> Tensor:
-        attention_output = self.attn(x, x, x, attention_mask)
+    def forward(self, x: Tensor, attention_mask: Tensor) -> Tensor:
+        attention_output = self.attn(x, attention_mask)
         add_norm = self.norm1(x + attention_output)
-        output = self.ff(attention_output)
+        output = self.ff(add_norm)
         ff_add_norm = self.norm2(add_norm + output)
         return self.dropout(ff_add_norm)

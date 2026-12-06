@@ -1,0 +1,15 @@
+[tools]
+python = "3.13"
+uv = "latest"
+
+[env]
+# Auto-create and activate .venv when entering the directory
+_.python.venv = { path = ".venv", create = true }
+
+[tasks.sync]
+description = "Install dependencies with uv"
+run = "uv sync"
+
+[tasks.test]
+description = "Run tests"
+run = "uv run pytest test"

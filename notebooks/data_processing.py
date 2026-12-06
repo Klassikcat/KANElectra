@@ -97,7 +97,7 @@ def _(split_sentences, text_sample, tokenizer):
 
     splited_sentences = split_sentences(text_sample)
 
-    def sample_func():
+    def sample_func() -> list[list[int]]:
         total_texts = [tokenizer(i, max_length=512, return_attention_mask=True, return_token_type_ids=True, truncation=True, padding="max_length").input_ids for i in splited_sentences]
         return total_texts
 

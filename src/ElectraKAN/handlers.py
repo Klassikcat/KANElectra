@@ -2,25 +2,28 @@ import torch
 from collections.abc import Mapping
 from typing import cast
 
-from torch import (
-    Tensor,
-    LongTensor,
-)
-from typing_extensions import override
+from torch import Tensor
 import torch.nn.functional as F
 import lightning.pytorch as pl
 from torchmetrics.classification import Accuracy, Precision, Recall, FBetaScore
 from omegaconf import DictConfig
 from .modules import ElectraGenerator, ElectraDiscriminator
+from .kan import KANLinear
+
+
+Batch = tuple[Tensor, Tensor, Tensor, Tensor]
 
 
 class ElectraModel(pl.LightningModule):
-    def __init__(self, config: DictConfig):
+    def __init__(self, config: DictConfig) -> None:
         super(ElectraModel, self).__init__()
         self.generator = ElectraGenerator(**config.generator)
         self.discriminator = ElectraDiscriminator(**config.discriminator)
         self.config = config
-        self._automatic_optimization = False
+        self.automatic_optimization = False
+        # Sparsity regularization on discriminator spline weights
+        # (L1 + entropy, as in the KAN paper). 0 disables it.
+        self.kan_reg_weight = float(config.get("kan_reg_weight", 0.0))
 
         self.accuracy = Accuracy(task="multiclass", num_classes=2)
         self.precision = Precision(task="multiclass", num_classes=2)
@@ -30,149 +33,141 @@ class ElectraModel(pl.LightningModule):
     def locate_mask(self, input_ids: Tensor) -> Tensor:
         return input_ids == self.config.mask_token_id
 
-    @override
     def forward(
         self,
-        input_ids: LongTensor,
-        attention_mask: LongTensor,
-        token_type_ids: LongTensor,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        # Output: Tensor[batch_size, seq_length, vocab_size]
-        generator_logits: Tensor = self.generator(
-            input_ids, attention_mask, token_type_ids
+        input_ids: Tensor,
+        attention_mask: Tensor,
+        token_type_ids: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Inference: returns (replaced_input_ids, discriminator_logits)."""
+        mask = self.locate_mask(input_ids)
+        gen_log_probs = self.generator(
+            input_ids, attention_mask, token_type_ids, select_mask=mask
         )
-        # Sample new tokens based on generator logits
-        # generator_logits shape: [batch_size, seq_length, vocab_size]
-        batch_size, seq_length, vocab_size = generator_logits.shape
-        probs = generator_logits.exp()  # Convert log probs to probs
-        probs_2d = probs.view(-1, vocab_size)  # Reshape to 2D for multinomial
-        sampled_ids = torch.multinomial(probs_2d, num_samples=1).view(batch_size, seq_length)
+        sampled = self.sample(gen_log_probs)
+        replaced = input_ids.clone()
+        replaced[mask] = sampled
+        return replaced, self.discriminator(replaced, attention_mask, token_type_ids)
 
-        # Replace masked tokens in input_ids with sampled_ids
-        input_ids_with_generated = input_ids.clone()
-        mask_token_indices = input_ids == self.config.mask_token_id
-        input_ids_with_generated[mask_token_indices] = sampled_ids[mask_token_indices]
+    @staticmethod
+    @torch.no_grad()
+    def sample(gen_log_probs: Tensor) -> Tensor:
+        """Sample one token per masked position from [M, vocab] log-probs."""
+        if gen_log_probs.numel() == 0:
+            return gen_log_probs.new_zeros(0, dtype=torch.long)
+        probs = gen_log_probs.detach().float().exp()
+        return torch.multinomial(probs, num_samples=1).squeeze(-1)
 
-        # Discriminator processes the replaced input_ids
-        discriminator_logits = self.discriminator(
-            input_ids_with_generated, attention_mask, token_type_ids
-        )
-        return generator_logits, discriminator_logits, sampled_ids
-
-    @override
-    def training_step(
-        self,
-        batch: tuple[LongTensor, LongTensor, LongTensor, LongTensor],
-        batch_idx: int,
-    ) -> None:
+    def _shared_step(self, batch: Batch, stage: str) -> None:
         masked_input_ids, attention_mask, token_type_ids, input_ids = batch
-        generator_logits, discriminator_logits, sampled_ids = self(
-            masked_input_ids, attention_mask, token_type_ids
-        )
+        training = stage == "train"
+        mask = self.locate_mask(masked_input_ids)
+        has_masked = bool(mask.any())
 
-        optimizers = cast(list[torch.optim.Optimizer], self.trainer.optimizers)
-        generator_optimizer, discriminator_optimizer = optimizers
+        if training:
+            generator_optimizer, discriminator_optimizer = cast(
+                list[torch.optim.Optimizer], self.optimizers()
+            )
 
-        mask_token_indices = self.locate_mask(masked_input_ids)
-        generator_loss = self.generator_loss(
-            generator_logits, input_ids, mask_token_indices
+        # 1) Generator: logits only on masked positions ([M, vocab], not
+        #    [B, L, vocab]). Its graph is freed by backward before the
+        #    discriminator runs, so both graphs never sit in memory at once.
+        if has_masked:
+            gen_log_probs = self.generator(
+                masked_input_ids, attention_mask, token_type_ids, select_mask=mask
+            )
+            generator_loss = F.nll_loss(gen_log_probs, input_ids[mask])
+            if training:
+                self.manual_backward(generator_loss)
+                generator_optimizer.step()
+                generator_optimizer.zero_grad()
+            self.log(
+                f"{stage}_generator_loss",
+                generator_loss.detach(),
+                on_step=True,
+                on_epoch=True,
+                prog_bar=True,
+            )
+            sampled = self.sample(gen_log_probs)
+            del gen_log_probs, generator_loss
+        else:
+            sampled = input_ids.new_zeros(0)
+
+        # 2) Discriminator on (original tokens with masked ones replaced).
+        replaced = input_ids.clone()
+        replaced[mask] = sampled
+        labels = self.create_discriminator_labels(input_ids, replaced)
+        discriminator_logits = self.discriminator(
+            replaced, attention_mask, token_type_ids
         )
+        valid = attention_mask.bool()  # ignore [PAD]
+        logits_valid = discriminator_logits[valid]
+        labels_valid = labels[valid]
+        discriminator_loss = F.cross_entropy(logits_valid, labels_valid)
+
+        loss = discriminator_loss
+        if self.kan_reg_weight > 0:
+            reg = self.kan_regularization_loss()
+            self.log(f"{stage}_kan_reg", reg.detach(), on_epoch=True)
+            loss = loss + self.kan_reg_weight * reg
+
+        if training:
+            self.manual_backward(loss)
+            discriminator_optimizer.step()
+            discriminator_optimizer.zero_grad()
+
         self.log(
-            "train_generator_loss",
-            generator_loss,
+            f"{stage}_discriminator_loss",
+            discriminator_loss.detach(),
             on_step=True,
             on_epoch=True,
             prog_bar=True,
         )
-        generator_loss.backward()
-        generator_optimizer.step()
-        generator_optimizer.zero_grad()
+        if stage == "val":
+            # Monitored by ModelCheckpoint. The discriminator is the model
+            # kept after pretraining.
+            self.log("val_loss", discriminator_loss.detach(), on_epoch=True)
 
-        generated_labels = self.create_discriminator_labels(
-            input_ids, sampled_ids, mask_token_indices
-        )
-
-        discriminator_loss = self.discriminator_loss(
-            discriminator_logits, generated_labels
-        )
+        preds = torch.argmax(logits_valid.detach(), dim=-1)
+        self.log(f"{stage}_accuracy", self.accuracy(preds, labels_valid), on_epoch=True)
         self.log(
-            "train_discriminator_loss",
-            discriminator_loss,
-            on_step=True,
+            f"{stage}_precision", self.precision(preds, labels_valid), on_epoch=True
+        )
+        self.log(f"{stage}_recall", self.recall(preds, labels_valid), on_epoch=True)
+        self.log(
+            f"{stage}_f1",
+            self.f1(preds, labels_valid),
             on_epoch=True,
             prog_bar=True,
+            on_step=training,
         )
 
-        discriminator_loss.backward()
-        discriminator_optimizer.step()  # noqa
-        discriminator_optimizer.zero_grad()  # noqa
-
-        preds = torch.argmax(discriminator_logits, dim=-1)
-        self.log(
-            "train_accuracy", self.accuracy(preds, generated_labels), on_epoch=True
-        )
-        self.log(
-            "train_precision", self.precision(preds, generated_labels), on_epoch=True
-        )
-        self.log("train_recall", self.recall(preds, generated_labels), on_epoch=True)
-        self.log(
-            "train_f1",
-            self.f1(preds, generated_labels),
-            on_epoch=True,
-            prog_bar=True,
-            on_step=True,
-        )
+    def training_step(self, batch: Batch, batch_idx: int) -> None:
+        self._shared_step(batch, "train")
 
     @torch.no_grad()
-    def validation_step(
+    def validation_step(self, batch: Batch, batch_idx: int) -> None:
+        self._shared_step(batch, "val")
+
+    @torch.no_grad()
+    def test_step(self, batch: Batch, batch_idx: int) -> None:
+        self._shared_step(batch, "test")
+
+    def kan_regularization_loss(self) -> Tensor:
+        # Covers the classifier head and the spline inside every
+        # LowRankKANLinear (each holds a KANLinear).
+        terms = [
+            m.regularization_loss()
+            for m in self.discriminator.modules()
+            if isinstance(m, KANLinear)
+        ]
+        if not terms:
+            return torch.zeros((), device=self.device)
+        return torch.stack(terms).sum()
+
+    def configure_optimizers(
         self,
-        batch: tuple[LongTensor, LongTensor, LongTensor, LongTensor],
-        batch_idx: int,
-    ) -> None:
-        masked_input_ids, attention_mask, token_type_ids, input_ids = batch
-        generator_logits, discriminator_logits, sampled_ids = self(
-            masked_input_ids, attention_mask, token_type_ids
-        )
-
-        mask_token_indices = self.locate_mask(masked_input_ids)
-        generator_loss = self.generator_loss(
-            generator_logits, input_ids, mask_token_indices
-        )
-
-        generated_labels = self.create_discriminator_labels(
-            input_ids, sampled_ids, mask_token_indices
-        )
-
-        discriminator_loss = self.discriminator_loss(
-            discriminator_logits, generated_labels
-        )
-
-        self.log(
-            "val_generator_loss",
-            generator_loss,
-            on_step=True,
-            on_epoch=True,
-            prog_bar=True,
-        )
-        self.log(
-            "val_discriminator_loss",
-            discriminator_loss,
-            on_step=True,
-            on_epoch=True,
-            prog_bar=True,
-        )
-
-        preds = torch.argmax(discriminator_logits, dim=-1)
-        self.log("val_accuracy", self.accuracy(preds, generated_labels), on_epoch=True)
-        self.log(
-            "val_precision", self.precision(preds, generated_labels), on_epoch=True
-        )
-        self.log("val_recall", self.recall(preds, generated_labels), on_epoch=True)
-        self.log(
-            "val_f1", self.f1(preds, generated_labels), on_epoch=True, prog_bar=True
-        )
-
-    def configure_optimizers(self):
+    ) -> tuple[list[torch.optim.Optimizer], list[torch.optim.lr_scheduler.LRScheduler]]:
         generator_optimizer = torch.optim.Adam(
             self.generator.parameters(), lr=self.config.generator_lr
         )
@@ -180,24 +175,6 @@ class ElectraModel(pl.LightningModule):
             self.discriminator.parameters(), lr=self.config.discriminator_lr
         )
         return [generator_optimizer, discriminator_optimizer], []
-
-    def generator_loss(
-        self,
-        generator_logits: LongTensor,
-        input_ids: LongTensor,
-        mask_token_indices: Tensor,
-    ) -> Tensor:
-        # Only calculate loss for masked tokens
-        logits_for_masked = generator_logits[mask_token_indices]
-        labels_for_masked = input_ids[mask_token_indices]
-        return F.cross_entropy(logits_for_masked, labels_for_masked)
-
-    def discriminator_loss(
-        self, discriminator_logits: LongTensor, generated_labels: Tensor | LongTensor
-    ) -> Tensor:
-        return F.cross_entropy(
-            discriminator_logits.view(-1, 2), generated_labels.view(-1)
-        )
 
     def on_save_checkpoint(self, checkpoint: dict[str, object]) -> None:
         checkpoint["generator_state_dict"] = self.generator.state_dict()
@@ -213,14 +190,9 @@ class ElectraModel(pl.LightningModule):
         self.generator.load_state_dict(generator_state)
         self.discriminator.load_state_dict(discriminator_state)
 
+    @staticmethod
     def create_discriminator_labels(
-        self,
-        input_ids: LongTensor,
-        sampled_ids: Tensor | LongTensor,
-        mask_token_indices: Tensor,
-    ) -> torch.Tensor:
-        labels = torch.zeros_like(input_ids)
-        labels[mask_token_indices] = (
-            input_ids[mask_token_indices] != sampled_ids[mask_token_indices]
-        ).long()
-        return labels
+        input_ids: Tensor, replaced_input_ids: Tensor
+    ) -> Tensor:
+        """1 where the generator's sample differs from the original token."""
+        return (input_ids != replaced_input_ids).long()

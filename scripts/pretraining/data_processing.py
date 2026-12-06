@@ -9,7 +9,7 @@ from transformers import AutoTokenizer
 
 
 class DatasetDownloader:
-    def __init__(self, dataset_config: DictConfig):
+    def __init__(self, dataset_config: DictConfig) -> None:
         self.dataset_config = dataset_config
 
     async def download_dataset(self, dataset_name: str, dataset_version: str, dataset_split: str) -> Dataset:
@@ -46,7 +46,7 @@ class DatasetDownloader:
 
 
 class DatasetPreprocessor:
-    def __init__(self, tokenizer_path: str):
+    def __init__(self, tokenizer_path: str) -> None:
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
 
     def is_title(self, word: str, titles: list[str]) -> bool:

@@ -39,7 +39,7 @@ class OnnxCompiler(ModelCheckpoint):
         opt_shape: tuple[int, int] = (16, 512),
         max_shape: tuple[int, int] = (32, 512),
         save_mixed_precision: bool = True,
-    ):
+    ) -> None:
         super().__init__(
             dirpath=dirpath,
             filename=filename,
@@ -79,7 +79,7 @@ class OnnxCompiler(ModelCheckpoint):
             self.builder = None
             self.network = None
 
-    def on_train_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
+    def on_train_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         super().on_train_epoch_end(trainer, pl_module)
         monitor_candidates = self._monitor_candidates(trainer)
         if (
@@ -92,7 +92,7 @@ class OnnxCompiler(ModelCheckpoint):
 
     def on_validation_epoch_end(
         self, trainer: pl.Trainer, pl_module: pl.LightningModule
-    ):
+    ) -> None:
         super().on_validation_epoch_end(trainer, pl_module)
         monitor_candidates = self._monitor_candidates(trainer)
         if (

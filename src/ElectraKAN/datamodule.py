@@ -1,4 +1,5 @@
 import csv
+from typing import Self
 from pathlib import Path
 from os import PathLike
 
@@ -86,7 +87,7 @@ class StreamingElectraPretrainingDataset(Dataset[Batch]):
             with open(self.path, 'r') as f:
                 return sum(1 for _ in f) - 1  # 헤더 제외
                 
-    def _load_next_chunk(self):
+    def _load_next_chunk(self) -> None:
         if str(self.path).endswith('.parquet'):
             table = pq.read_table(self.path).slice(
                 self.current_chunk_idx, self.chunk_size
@@ -112,15 +113,16 @@ class StreamingElectraPretrainingDataset(Dataset[Batch]):
         sep_positions = torch.where(tokens == sep_token_id)[0]
         if len(sep_positions) == 0:
             raise ValueError("SEP token not found in sequence")
-        end_of_token = int(sep_positions[0]) - 1
+        # Candidates: positions 1 .. sep-1 (exclude [CLS] and [SEP]).
+        end_of_token = int(sep_positions[0])
         masked_indices = torch.bernoulli(torch.full((end_of_token,), 0.15)).bool()
-        if masked_indices[0]:
-            masked_indices[0] = False
+        masked_indices[0] = False
+        # Pad on the right: tokens are left-aligned, [PAD] comes after [SEP].
         padded_masked_indices: torch.Tensor = F.pad(
             masked_indices,
             mode="constant",
             value=False,
-            pad=(self.max_length - end_of_token, 0),
+            pad=(0, tokens.size(0) - end_of_token),
         )
         mask_token_id = self.tokenizer.mask_token_id
         if not isinstance(mask_token_id, int):
@@ -165,7 +167,7 @@ class StreamingElectraPretrainingDataset(Dataset[Batch]):
         text_b_row: int | None = None,
         max_length: int = 512,
         chunk_size: int = 1000
-    ):
+    ) -> Self:
         if isinstance(tokenizer, str):
             tokenizer_instance = AutoTokenizer.from_pretrained(tokenizer)
         else:
@@ -180,7 +182,7 @@ class StreamingElectraPretrainingDataset(Dataset[Batch]):
         text_column: str,
         max_length: int = 512,
         chunk_size: int = 1000
-    ):
+    ) -> Self:
         if isinstance(tokenizer, str):
             tokenizer_instance = AutoTokenizer.from_pretrained(tokenizer)
         else:
@@ -228,7 +230,7 @@ class StreamingElectraClassificationDataset(Dataset[Batch]):
                 labels = set(row[1] for row in reader)
         return {label: idx for idx, label in enumerate(sorted(labels))}
                 
-    def _load_next_chunk(self):
+    def _load_next_chunk(self) -> None:
         if str(self.path).endswith('.parquet'):
             table = pq.read_table(self.path).slice(
                 self.current_chunk_idx, self.chunk_size
@@ -281,7 +283,7 @@ class StreamingElectraClassificationDataset(Dataset[Batch]):
         text_b_row: int | None = None,
         max_length: int = 512,
         chunk_size: int = 1000
-    ):
+    ) -> Self:
         if isinstance(tokenizer, str):
             tokenizer_instance = AutoTokenizer.from_pretrained(tokenizer)
         else:
@@ -297,7 +299,7 @@ class StreamingElectraClassificationDataset(Dataset[Batch]):
         label_column: str,
         max_length: int = 512,
         chunk_size: int = 1000
-    ):
+    ) -> Self:
         if isinstance(tokenizer, str):
             tokenizer_instance = AutoTokenizer.from_pretrained(tokenizer)
         else:

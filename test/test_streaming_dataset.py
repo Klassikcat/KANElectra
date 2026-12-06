@@ -17,7 +17,7 @@ from src.ElectraKAN.datamodule import StreamingElectraPretrainingDataset
 from scripts.pretraining.data_processing import DatasetPreprocessor
 
 
-def test_dataset_download_and_preprocess():
+def test_dataset_download_and_preprocess() -> None:
     """위키피디아 데이터셋 다운로드 및 전처리 테스트"""
     # 1. 데이터셋 다운로드
     dataset = cast(
@@ -38,7 +38,7 @@ def test_dataset_download_and_preprocess():
     assert os.path.exists(output_path), "Parquet 파일이 생성되지 않았습니다."
 
 
-def test_streaming_dataset_loading():
+def test_streaming_dataset_loading() -> None:
     """스트리밍 데이터셋 로딩 테스트"""
     # 1. 데이터셋 생성
     tokenizer = AutoTokenizer.from_pretrained("google/electra-base-discriminator")
@@ -71,7 +71,7 @@ def test_streaming_dataset_loading():
         assert input_ids.dtype == torch.long, f"input_ids dtype error at index {i}"
 
 
-def test_chunk_loading():
+def test_chunk_loading() -> None:
     """청크 로딩 테스트"""
     tokenizer = AutoTokenizer.from_pretrained("google/electra-base-discriminator")
     dataset = StreamingElectraPretrainingDataset(
