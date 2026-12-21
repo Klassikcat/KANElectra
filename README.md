@@ -1,3 +1,22 @@
+---
+library_name: pytorch
+pipeline_tag: token-classification
+language:
+  - en
+datasets:
+  - Salesforce/wikitext
+tags:
+  - electra
+  - kolmogorov-arnold-networks
+  - b-spline
+  - replaced-token-detection
+metrics:
+  - accuracy
+  - f1
+  - precision
+  - recall
+---
+
 # KANElectra — ELECTRA with Low-Rank B-Spline Kolmogorov–Arnold Networks
 
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-klassikcat%2FKANElectra-yellow)](https://huggingface.co/klassikcat/KANElectra)
