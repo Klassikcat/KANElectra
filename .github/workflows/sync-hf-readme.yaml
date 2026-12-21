@@ -1,0 +1,32 @@
+name: Sync README to Hugging Face
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "README.md"
+      - "static/**"
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install huggingface_hub
+        run: pip install -q "huggingface_hub>=0.34"
+
+      - name: Upload README and static assets to Hugging Face Hub
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          hf upload klassikcat/KANElectra README.md README.md --repo-type model
+          hf upload klassikcat/KANElectra static static --repo-type model
