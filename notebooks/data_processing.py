@@ -25,7 +25,7 @@ def _(datasets_us):
 
 @app.cell
 def _(datasets_us):
-    from transformers import AutoTokenizer
+    from transformers.models.auto.tokenization_auto import AutoTokenizer  # top-level import makes pyright parse ~1800 files
 
     text_sample = datasets_us[0]["text"]
     tokenizer = AutoTokenizer.from_pretrained("google/electra-base-discriminator")

@@ -5,7 +5,7 @@ from typing import Any
 from collections.abc import Generator
 from omegaconf import DictConfig
 from datasets import load_dataset, Dataset
-from transformers import AutoTokenizer
+from transformers.models.auto.tokenization_auto import AutoTokenizer  # top-level import makes pyright parse ~1800 files
 
 
 class DatasetDownloader:

@@ -18,6 +18,33 @@ def make_projection(
     return LowRankKANLinear(in_features, out_features, **dict(kan))
 
 
+def init_transformer_weights(
+    module: nn.Module, initializer_range: float = 0.02
+) -> None:
+    """Standard BERT/ELECTRA initialization (N(0, 0.02)) while preserving
+    LoRA-style zero-init on LowRankKANLinear.up and KANLinear spline init."""
+    if isinstance(module, nn.Linear):
+        nn.init.normal_(module.weight, mean=0.0, std=initializer_range)
+        if module.bias is not None:
+            nn.init.zeros_(module.bias)
+    elif isinstance(module, nn.Embedding):
+        nn.init.normal_(module.weight, mean=0.0, std=initializer_range)
+        if module.padding_idx is not None:
+            module.weight.data[module.padding_idx].zero_()
+    elif isinstance(module, nn.LayerNorm):
+        if module.weight is not None:
+            nn.init.ones_(module.weight)
+        if module.bias is not None:
+            nn.init.zeros_(module.bias)
+
+
+def _apply_init(root: nn.Module) -> None:
+    root.apply(init_transformer_weights)
+    for m in root.modules():
+        if isinstance(m, LowRankKANLinear):
+            nn.init.zeros_(m.up.weight)
+
+
 class ElectraGenerator(nn.Module):
     """
     The generator is discarded after pretraining, so it uses plain
@@ -58,6 +85,7 @@ class ElectraGenerator(nn.Module):
             gradient_checkpointing=gradient_checkpointing,
         )
         self.generator = GeneratorOutput(hidden_dim, vocab_size)
+        _apply_init(self)
 
     def forward(
         self,
@@ -130,6 +158,7 @@ class ElectraDiscriminator(nn.Module):
             if classifier_kan
             else nn.Linear(hidden_dim, num_labels)
         )
+        _apply_init(self)
 
     def forward(
         self,
@@ -196,6 +225,7 @@ class InputEmbedding(nn.Module):
         self.embedding = nn.Embedding(vocab_size, embedding_dim)
         self.positional_embedding = nn.Embedding(max_pos_embedding, embedding_dim)
         self.token_type_embedding = nn.Embedding(vocab_type_size, embedding_dim)
+        self.norm = nn.LayerNorm(embedding_dim)
         self.dropout = nn.Dropout(embedding_dropout_p)
 
     def forward(
@@ -214,7 +244,7 @@ class InputEmbedding(nn.Module):
             + self.positional_embedding(position_ids)
             + self.token_type_embedding(token_type_ids)
         )
-        return self.dropout(embeddings)
+        return self.dropout(self.norm(embeddings))
 
 
 class MultiHeadAttention(nn.Module):
@@ -290,11 +320,9 @@ class EncoderLayer(nn.Module):
         self.ff = FeedForward(dim, hidden_dim, dropout_p)
         self.norm1 = nn.LayerNorm(dim)
         self.norm2 = nn.LayerNorm(dim)
-        self.dropout = nn.Dropout(dropout_p)
 
     def forward(self, x: Tensor, attention_mask: Tensor) -> Tensor:
         attention_output = self.attn(x, attention_mask)
         add_norm = self.norm1(x + attention_output)
         output = self.ff(add_norm)
-        ff_add_norm = self.norm2(add_norm + output)
-        return self.dropout(ff_add_norm)
+        return self.norm2(add_norm + output)

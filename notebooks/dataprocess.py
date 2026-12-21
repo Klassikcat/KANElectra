@@ -7,7 +7,7 @@ datasets_us = load_dataset("wikipedia", "20220301.en", split="train[:1%]")
 
 #%%
 
-from transformers import AutoTokenizer
+from transformers.models.auto.tokenization_auto import AutoTokenizer  # top-level import makes pyright parse ~1800 files
 
 text_sample = datasets_us[0]["text"]
 tokenizer = AutoTokenizer.from_pretrained("google/electra-base-discriminator")

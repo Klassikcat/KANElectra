@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from typing import Any, cast
 from datasets import load_dataset, Dataset
-from transformers import AutoTokenizer
+from transformers.models.auto.tokenization_auto import AutoTokenizer  # top-level import makes pyright parse ~1800 files
 import pyarrow as pa
 from pyarrow import parquet as pq
 import tqdm

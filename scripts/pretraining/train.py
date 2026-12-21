@@ -1,6 +1,6 @@
 import hydra
 import orjson
-from transformers import AutoTokenizer
+from transformers.models.auto.tokenization_auto import AutoTokenizer  # top-level import makes pyright parse ~1800 files
 from omegaconf import DictConfig
 import lightning.pytorch as pl
 from pyarrow import parquet as pq

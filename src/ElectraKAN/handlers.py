@@ -1,3 +1,4 @@
+import math
 import torch
 from collections.abc import Mapping
 from typing import cast
@@ -24,13 +25,16 @@ class ElectraModel(pl.LightningModule):
         # Sparsity regularization on discriminator spline weights
         # (L1 + entropy, as in the KAN paper). 0 disables it.
         self.kan_reg_weight = float(config.get("kan_reg_weight", 0.0))
+        self.weight_decay = float(config.get("weight_decay", 0.01))
+        self.grad_clip_val = float(config.get("grad_clip_val", 1.0))
+        self.warmup_steps = int(config.get("warmup_steps", 2000))
 
-        self.accuracy = Accuracy(task="multiclass", num_classes=2, ignore_index=-100)
-        self.precision = Precision(task="multiclass", num_classes=2, ignore_index=-100)
-        self.recall = Recall(task="multiclass", num_classes=2, ignore_index=-100)
-        self.f1 = FBetaScore(
-            task="multiclass", num_classes=2, beta=1.0, ignore_index=-100
-        )
+        # Binary metrics evaluate class 1 (replaced token) detection directly;
+        # multiclass default (micro average) equals accuracy and masks collapse.
+        self.accuracy = Accuracy(task="binary", ignore_index=-100)
+        self.precision = Precision(task="binary", ignore_index=-100)
+        self.recall = Recall(task="binary", ignore_index=-100)
+        self.f1 = FBetaScore(task="binary", beta=1.0, ignore_index=-100)
 
     def locate_mask(self, input_ids: Tensor) -> Tensor:
         return input_ids == self.config.mask_token_id
@@ -85,6 +89,12 @@ class ElectraModel(pl.LightningModule):
             generator_optimizer, discriminator_optimizer = cast(
                 list[torch.optim.Optimizer], self.optimizers()
             )
+            schedulers = self.lr_schedulers()
+            generator_scheduler, discriminator_scheduler = (
+                cast(list[torch.optim.lr_scheduler.LRScheduler], schedulers)
+                if isinstance(schedulers, list) and len(schedulers) == 2
+                else (None, None)
+            )
 
         # 1) Generator forward/backward (freed before discriminator runs).
         #    On XLA/TPU, keep static [B, L, V] shapes to avoid per-step recompilation.
@@ -104,8 +114,16 @@ class ElectraModel(pl.LightningModule):
             generator_loss = nll_sum / mask.sum().clamp(min=1)
             if training:
                 self.manual_backward(generator_loss)
+                if self.grad_clip_val > 0:
+                    self.clip_gradients(
+                        generator_optimizer,
+                        gradient_clip_val=self.grad_clip_val,
+                        gradient_clip_algorithm="norm",
+                    )
                 generator_optimizer.step()
                 generator_optimizer.zero_grad()
+                if generator_scheduler is not None:
+                    generator_scheduler.step()
             self.log(
                 f"{stage}_generator_loss",
                 generator_loss.detach(),
@@ -125,8 +143,16 @@ class ElectraModel(pl.LightningModule):
                 generator_loss = F.nll_loss(gen_log_probs, input_ids[mask])
                 if training:
                     self.manual_backward(generator_loss)
+                    if self.grad_clip_val > 0:
+                        self.clip_gradients(
+                            generator_optimizer,
+                            gradient_clip_val=self.grad_clip_val,
+                            gradient_clip_algorithm="norm",
+                        )
                     generator_optimizer.step()
                     generator_optimizer.zero_grad()
+                    if generator_scheduler is not None:
+                        generator_scheduler.step()
                 self.log(
                     f"{stage}_generator_loss",
                     generator_loss.detach(),
@@ -172,8 +198,16 @@ class ElectraModel(pl.LightningModule):
 
         if training:
             self.manual_backward(loss)
+            if self.grad_clip_val > 0:
+                self.clip_gradients(
+                    discriminator_optimizer,
+                    gradient_clip_val=self.grad_clip_val,
+                    gradient_clip_algorithm="norm",
+                )
             discriminator_optimizer.step()
             discriminator_optimizer.zero_grad()
+            if discriminator_scheduler is not None:
+                discriminator_scheduler.step()
 
         self.log(
             f"{stage}_discriminator_loss",
@@ -223,16 +257,70 @@ class ElectraModel(pl.LightningModule):
             return torch.zeros((), device=self.device)
         return torch.stack(terms).sum()
 
+    def _adamw_param_groups(
+        self, module: torch.nn.Module
+    ) -> list[dict[str, object]]:
+        decay, no_decay = [], []
+        for name, param in module.named_parameters():
+            if not param.requires_grad:
+                continue
+            if param.ndim < 2 or name.endswith(".bias") or "norm" in name:
+                no_decay.append(param)
+            else:
+                decay.append(param)
+        return [
+            {"params": decay, "weight_decay": self.weight_decay},
+            {"params": no_decay, "weight_decay": 0.0},
+        ]
+
+    def _build_scheduler(
+        self, optimizer: torch.optim.Optimizer, total_steps: int
+    ) -> torch.optim.lr_scheduler.LambdaLR:
+        warmup = min(self.warmup_steps, max(1, total_steps // 10))
+        min_lr_ratio = 0.05
+
+        def lr_lambda(step: int) -> float:
+            if step < warmup:
+                return float(step + 1) / float(max(1, warmup))
+            if total_steps <= warmup:
+                return 1.0
+            progress = min(
+                1.0, float(step - warmup) / float(max(1, total_steps - warmup))
+            )
+            cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+            return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
     def configure_optimizers(
         self,
     ) -> tuple[list[torch.optim.Optimizer], list[torch.optim.lr_scheduler.LRScheduler]]:
-        generator_optimizer = torch.optim.Adam(
-            self.generator.parameters(), lr=self.config.generator_lr
+        generator_optimizer = torch.optim.AdamW(
+            self._adamw_param_groups(self.generator),
+            lr=self.config.generator_lr,
+            betas=(0.9, 0.999),
+            eps=1e-6,
         )
-        discriminator_optimizer = torch.optim.Adam(
-            self.discriminator.parameters(), lr=self.config.discriminator_lr
+        discriminator_optimizer = torch.optim.AdamW(
+            self._adamw_param_groups(self.discriminator),
+            lr=self.config.discriminator_lr,
+            betas=(0.9, 0.999),
+            eps=1e-6,
         )
-        return [generator_optimizer, discriminator_optimizer], []
+        est_steps = getattr(self.trainer, "estimated_stepping_batches", 0)
+        total_steps = (
+            int(est_steps)
+            if isinstance(est_steps, (int, float)) and math.isfinite(est_steps) and est_steps > 0
+            else max(self.warmup_steps * 10, 10000)
+        )
+        generator_scheduler = self._build_scheduler(generator_optimizer, total_steps)
+        discriminator_scheduler = self._build_scheduler(
+            discriminator_optimizer, total_steps
+        )
+        return (
+            [generator_optimizer, discriminator_optimizer],
+            [generator_scheduler, discriminator_scheduler],
+        )
 
     def on_save_checkpoint(self, checkpoint: dict[str, object]) -> None:
         checkpoint["generator_state_dict"] = self.generator.state_dict()

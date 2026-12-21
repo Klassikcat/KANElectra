@@ -26,8 +26,11 @@ datamodule:
   pin_memory: True
   chunk_size: 1000 #
 nn:
-  generator_lr: 1e-3
-  discriminator_lr: 1e-3
+  generator_lr: 3e-4
+  discriminator_lr: 2e-4
+  weight_decay: 0.01
+  grad_clip_val: 1.0
+  warmup_steps: 2000
   mask_token_id: 103 # [MASK] token of google/electra-base-discriminator
   # L1 + entropy sparsity on discriminator spline weights. Raise (e.g. 1e-5 ~ 1e-4)
   # when you want sparser, easier-to-read edge functions; 0 disables it.
