@@ -1,6 +1,20 @@
+---
+language:
+- en
+library_name: pytorch
+datasets:
+- Salesforce/wikitext
+tags:
+- electra
+- kan
+- b-spline
+- transformer
+---
+
 # KANElectra — ELECTRA with Low-Rank B-Spline Kolmogorov–Arnold Networks
 
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-klassikcat%2FKANElectra-yellow)](https://huggingface.co/klassikcat/KANElectra)
+[![GitHub](https://img.shields.io/badge/GitHub-Klassikcat%2FKANElectra-black)](https://github.com/Klassikcat/KANElectra)
 
 ## Introduction
 
@@ -15,6 +29,10 @@ The pretrained **KANElectra Discriminator** (`94.44M` params, `0.90M` B-spline p
 - **Model Hub**: [https://huggingface.co/klassikcat/KANElectra](https://huggingface.co/klassikcat/KANElectra)
 
 ### Quick Load
+
+```shell
+pip install git+https://github.com/Klassikcat/KANElectra.git huggingface_hub safetensors transformers
+```
 
 ```python
 import json
