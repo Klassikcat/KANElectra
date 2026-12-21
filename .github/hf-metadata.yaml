@@ -1,0 +1,16 @@
+library_name: pytorch
+pipeline_tag: token-classification
+language:
+  - en
+datasets:
+  - Salesforce/wikitext
+tags:
+  - electra
+  - kolmogorov-arnold-networks
+  - b-spline
+  - replaced-token-detection
+metrics:
+  - accuracy
+  - f1
+  - precision
+  - recall

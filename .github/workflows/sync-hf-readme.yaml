@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "README.md"
+      - ".github/hf-metadata.yaml"
       - "static/**"
   workflow_dispatch:
 
@@ -28,5 +29,12 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          hf upload klassikcat/KANElectra README.md README.md --repo-type model
+          {
+            echo '---'
+            cat .github/hf-metadata.yaml
+            echo '---'
+            echo
+            cat README.md
+          } > "$RUNNER_TEMP/README.md"
+          hf upload klassikcat/KANElectra "$RUNNER_TEMP/README.md" README.md --repo-type model
           hf upload klassikcat/KANElectra static static --repo-type model
