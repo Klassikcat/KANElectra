@@ -92,6 +92,15 @@ with torch.no_grad():
 
 ![Training Curves](static/training_curves.png)
 
+#### Reading the Training Curves
+
+The curves illustrate the classic ELECTRA adversarial curriculum across five stages:
+1. **Rare-token shortcut (`step 0–300`)**: While the generator is still near-random (`gen_loss: 10.3 → 8.8`), the discriminator quickly catches rare/unnatural replacements (`F1 → ~0.25`).
+2. **Unigram reset (`step 300–1,000`)**: Once the generator learns corpus unigram frequencies (`gen_loss ~7.2`), the rare-token shortcut breaks and discriminator `F1` resets to `0.0`.
+3. **Discriminator context emergence (`step 1,000–3,000`)**: The discriminator begins using context (`val_loss: 0.415 → 0.356`, `val_f1: 0.0 → 0.25`).
+4. **Adversarial transition (`step 3,000–4,000`)**: The generator breaks past the `7.2` unigram plateau (`7.2 → 6.9`) and produces more plausible replacements, causing a brief dip in discriminator `F1` (`0.25 → 0.21`) and a small uptick in `val_loss` (`0.356 → 0.367`).
+5. **Joint convergence (`step 4,000–8,500`)**: Against the stronger generator, the discriminator learns richer contextual features and converges cleanly to `val_loss ≈ 0.215` and `val_f1 ≈ 0.67`.
+
 ## Explainability (`ElectraKAN.interpret`)
 
 Because the discriminator classifier head is a full B-spline `KANLinear` and every attention projection contains a `LowRankKANLinear`, you can inspect the learned model directly:
@@ -124,6 +133,11 @@ ratios = kan_nonlinearity_ratio(disc, input_ids, attention_mask, token_type_ids)
 ![Discriminator Classifier Head B-splines](static/classifier_bsplines.png)
 
 ![Last Layer Attention QKV Bottleneck B-splines](static/qkv_bsplines.png)
+
+#### Observations on the Learned B-Spline Curves
+
+- **Smooth `SiLU`-dominated edges under sparsity regularization**: Most top-ranked edges follow smooth, monotonic `±c · SiLU(x)` curves. In `KANLinear`, the sparsity penalty (`kan_reg_weight=1e-5`) applies to `spline_weight` while leaving `base_weight * SiLU(x)` unpenalized, so the optimizer suppresses spline oscillations (`kan_reg: 125 → 66`) whenever the 12-layer encoder representations are already separable with smooth monotonic boundaries.
+- **From curves to linguistic meaning**: Individual hidden dimensions (e.g., `hidden[461]`) are abstract in isolation. Pairing `explain_token()` (exact per-dimension logit attribution) with `max_activating_contexts()` links each active B-spline edge to concrete token contexts; setting `kan_reg_weight=0.0` (or disabling the `SiLU` base branch) can be used in ablations to study purely spline-driven nonlinearity.
 
 ## Installation
 
