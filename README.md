@@ -1,66 +1,135 @@
-# ElectraModel based on Kolmogorov–Arnold Network
+# KANElectra — ELECTRA with Low-Rank B-Spline Kolmogorov–Arnold Networks
+
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-klassikcat%2FKANElectra-yellow)](https://huggingface.co/klassikcat/KANElectra)
 
 ## Introduction
 
-Recently, Kolmogorov–Arnold Networks (KANs) have been introduced as a replacement for Fully Connected Layers.
-According to the authors of the paper, KANs have a significant advantage in terms of speed and performance compared to traditional FC layers.
+Kolmogorov–Arnold Networks (KANs) replace fixed linear weights with learnable univariate B-spline activation functions on edges, offering both expressive nonlinearity and direct interpretability.
 
-They are currently being actively applied in vision-based models and were recently applied to Transformer decoder models as well.
-It has been reported that this has resulted in a substantial improvement in both performance and throuthput side.
+While KANs have been explored in vision and decoder architectures, this repository applies B-spline KANs to an **ELECTRA Transformer Encoder** (**KANElectra**) — combining full-rank linear capacity with interpretable Low-Rank B-spline KAN attention projections and a full B-spline classifier head.
 
-Despite the verification of KANs' performance in various areas, I have not yet found examples of their application to the Transformer encoder part.
-In this repository, we aim to verify whether KANs can be applied to Transformer encoder models and to evaluate their performance.
+## Pretrained Model (Hugging Face)
 
-## Model Download link
+The pretrained **KANElectra Discriminator** (`94.44M` params, `0.90M` B-spline params) is available on Hugging Face:
 
-Once the model training is complete, a download link will be provided on Hugging Face.
+- **Model Hub**: [https://huggingface.co/klassikcat/KANElectra](https://huggingface.co/klassikcat/KANElectra)
 
-## About KAN Electra
+### Quick Load
+
+```python
+import json
+import torch
+from huggingface_hub import hf_hub_download
+from safetensors.torch import load_file
+from transformers import AutoTokenizer
+from ElectraKAN.modules import ElectraDiscriminator
+
+repo_id = "klassikcat/KANElectra"
+cfg = json.load(open(hf_hub_download(repo_id, "config.json")))
+tokenizer = AutoTokenizer.from_pretrained(repo_id)
+
+disc = ElectraDiscriminator(**cfg)
+disc.load_state_dict(load_file(hf_hub_download(repo_id, "model.safetensors")))
+disc.eval()
+
+enc = tokenizer("The quick brown fox jumps over the lazy dog.", return_tensors="pt")
+with torch.no_grad():
+    logits = disc(enc["input_ids"], enc["attention_mask"], enc["token_type_ids"])
+    prob_replaced = torch.softmax(logits, dim=-1)[0, :, 1]
+```
+
+## Architecture
 
 ![KAN Electra Model](static/electra.png)
 
-KAN Electra replaces the fully connected layers in a typical Transformer Encoder model with Kolmogorov–Arnold Networks (KANs). This modification aims to leverage the speed and performance benefits of KANs to enhance the efficiency and effectiveness of the Transformer Encoder.
+- **Generator (discarded after pretraining)**: Lightweight 12-layer standard Transformer (`hidden_dim=256`, `num_heads=4`, `ff_dim=1024`, `nn.Linear`, `25.27M` params) trained with Masked Language Modeling (15% dynamic masking).
+- **Discriminator (kept for downstream & interpretability)**: 12-layer Transformer (`hidden_dim=768`, `num_heads=12`, `ff_dim=2048`, `94.44M` params):
+  - **Attention (`LowRankKANLinear`)**: Fused QKV and output projections use a LoRA-style residual B-spline bottleneck:
+    $$y = Wx + b + U \cdot \mathrm{KAN}(\mathrm{LayerNorm}(Vx))$$
+    with `rank=64`, `grid_size=5`, `spline_order=3`, `grid_range=[-3, 3]`, and zero-initialized $U$ so training starts smoothly from a standard linear projection.
+  - **Classifier Head (`KANLinear`)**: Full B-spline KAN (`768 -> 2`) acting as a Generalized Additive Model ($z_c(h) = \sum_i \phi_{c,i}(h_i)$), allowing exact per-token attribution without approximations.
+  - **Initialization & Normalization**: Standard BERT/ELECTRA $\mathcal{N}(0, 0.02)$ initialization, `InputEmbedding` LayerNorm, and FlashAttention-compatible `F.scaled_dot_product_attention`.
 
-In the Encoder model, attention is implemented as self-attention using scaled-dot product attention.
+### Pretraining Setup & Results
 
-Self-attention allows the model to weigh the importance of different words in a sentence relative to each other, regardless of their position. This is particularly useful for capturing long-range dependencies in the input sequence.
+| Setting | Value |
+| --- | --- |
+| **Dataset** | `Salesforce/wikitext` (`wikitext-103-raw-v1`), packed into 512-token `[CLS] ... [SEP]` chunks (0% PAD waste) |
+| **Tokenizer** | `google/electra-base-discriminator` (`vocab_size=30,522`) |
+| **Precision & Hardware** | `bf16-mixed`, NVIDIA A100-SXM4-40GB (`batch_size=128`, `gradient_checkpointing=True`) |
+| **Optimizer & Schedule** | `AdamW` (`weight_decay=0.01`, `grad_clip=1.0`), Linear Warmup + Cosine Decay (`gen_lr=3e-4`, `disc_lr=2e-4`) |
+| **KAN Regularization** | `kan_reg_weight=1e-5` (L1 + entropy sparsity on B-spline weights) |
+| **Epochs** | 5 epochs |
 
-Scaled-dot product attention works as follows:
-1. **Query, Key, and Value Matrices**: The input embeddings are transformed into three matrices: Query (Q), Key (K), and Value (V).
-2. **Dot Product**: The Query matrix is multiplied by the Key matrix to obtain a score matrix. This score indicates the relevance of each word in the sequence to every other word.
-3. **Scaling**: The scores are scaled down by the square root of the dimension of the Key matrix to prevent the gradients from becoming too small during backpropagation.
-4. **Softmax**: The scaled scores are passed through a softmax function to obtain attention weights. These weights determine the importance of each word in the context of the current word.
-5. **Weighted Sum**: The attention weights are used to compute a weighted sum of the Value matrix, producing the final output of the attention mechanism.
+**Validation Metrics (Epoch 4 Best Checkpoint)**:
 
-This mechanism allows the model to focus on relevant parts of the input sequence, enhancing its ability to understand and generate complex patterns in the data.
+| Metric | Value |
+| --- | ---: |
+| `val_discriminator_loss` | `0.2211` |
+| `val_accuracy` | `91.40%` |
+| `val_f1` (binary, replaced token) | `0.6604` |
+| `val_precision` | `78.23%` |
+| `val_recall` | `57.14%` |
+| `val_generator_loss` | `6.731` |
 
-### Hyperparameters
+![Training Curves](static/training_curves.png)
 
-### Vocab
+## Explainability (`ElectraKAN.interpret`)
 
-I use Google's `google/electra-small-discriminator` for English model, `monologg/koelectra-base-v3-discriminator` for korean model. to train KANElectra model for pretraining.
+Because the discriminator classifier head is a full B-spline `KANLinear` and every attention projection contains a `LowRankKANLinear`, you can inspect the learned model directly:
 
-### Data
+```python
+from ElectraKAN.interpret import (
+    kan_layers,
+    top_edges,
+    plot_edges,
+    explain_token,
+    max_activating_contexts,
+    kan_nonlinearity_ratio,
+)
 
-## Requirements
+# 1) Plot top learned B-spline edge curves in the classifier head
+head = dict(kan_layers(disc))["classifier"]
+plot_edges(head, top_edges(head, k=12), cols=4)
 
-```text
-python 3.8 or higher
-torch >= 2.2.0
-torch-tensorRT
-hydra
-lightning
-transformers
+# 2) Exact per-dimension attribution for a single token's decision
+#    sum_i (phi_{1,i}(h_i) - phi_{0,i}(h_i)) == logit(replaced) - logit(original)
+attrs = explain_token(head, hidden_vec, top_k=8)
+
+# 3) Link top hidden dimensions to human-readable max-activating contexts
+ctx = max_activating_contexts(disc, val_loader, tokenizer, dims=[d for d, _, _ in attrs[:3]])
+
+# 4) Measure ||U * KAN(LN(Vx))|| / ||Wx + b|| across all 12 encoder layers
+ratios = kan_nonlinearity_ratio(disc, input_ids, attention_mask, token_type_ids)
 ```
 
-## CLI
+![Discriminator Classifier Head B-splines](static/classifier_bsplines.png)
 
-### Train
+![Last Layer Attention QKV Bottleneck B-splines](static/qkv_bsplines.png)
 
-ElectraKAN uses Hydra from Meta Inc to simplify configuring parameters and Easy-to-plug parameters in CLI. You can train ElectraKAN with your own code by using Hydra's own syntax here ss an example of training Electra Language model using generator and discriminator.
+## Installation
 
+```shell
+# Install from source (Python >= 3.10, PyTorch >= 2.2)
+pip install -e .
 
-#### Train using Helm Charts
+# Or with uv
+uv sync
+```
+
+## Training
+
+### Google Colab (Recommended — GPU / TPU Auto-Config)
+
+Open [notebooks/train_colab_a100.ipynb](notebooks/train_colab_a100.ipynb) to pretrain on Colab GPU (A100 / L4 / T4) or TPU, plot training curves & learned B-spline edge curves, run explainability analysis, and export to Hugging Face Hub.
+
+### Local CLI (Hydra)
+
+```shell
+python scripts/pretraining/train.py
+```
+
+### Helm Charts
 
 ```shell
 # Run training with default configuration
@@ -80,26 +149,14 @@ The Helm chart uses the following resources:
 - CPU: 8 vCPU
 - GPU: 4 GPUs
 - Memory: 8Gi (request) / 16Gi (limit)
-- Node: Scheduled on nodes with label env=batch
+- Node: Scheduled on nodes with label `env=batch`
 
-#### Docker
+### Docker
 
 ```shell
 git clone https://github.com/Klassikcat/KANElectra
-docker buildx build -t kanelectra:latest -f nvidia.Dockerfile .
+docker buildx build -t kanelectra:latest -f Dockerfile .
 docker run <image-name>
-```
-
-#### On Local Machine
-
-```shell
-python scripts/pretraining/train.py
-```
-
-### Test(TODO)
-
-```shell
-python scripts/pretraining/test.py
 ```
 
 ## TensorRT Convert
@@ -111,21 +168,4 @@ trtexec \
     --minShape=1x512,1x512,1x512 \
     --optShape=${opt_batch_size}x512,${opt_batch_size}x512,${opt_batch_size}x512 \
     --maxShape=${max_batch_size}x512,${max_batch_size}x512,${max_batch_size}x512
-```
-
-#### Install Package
-
-```shell
-# Install from source
-pip install -e .
-
-# Install with development dependencies
-pip install -e ".[dev]"
-```
-
-After installation, you can use ElectraKAN in your Python code:
-
-```python
-from ElectraKAN import ElectraModel
-from ElectraKAN.datamodule import ElectraKANDataModule
 ```
